@@ -338,4 +338,27 @@ mod tests {
         assert!(matches!(codec.decode(&mut buf), Ok(None)));
         assert!(buf.capacity() <= MAX_REASONABLE_CAPACITY);
     }
+
+    #[test]
+    fn obfs_roundtrip_through_codec() {
+        let mut a = BytesCodec::new();
+        let mut b = BytesCodec::new();
+        a.obfs = Some(crate::obfs::Obfs::new(b"codec-test".to_vec()));
+        b.obfs = Some(crate::obfs::Obfs::new(b"codec-test".to_vec()));
+        let big = vec![7u8; 5000];
+        let mut wire = BytesMut::new();
+        a.encode(Bytes::from_static(b"hello"), &mut wire).unwrap();
+        a.encode(Bytes::from_static(b"world"), &mut wire).unwrap();
+        a.encode(Bytes::from(big.clone()), &mut wire).unwrap();
+        // 逐字节喂入，验证分片解码。
+        let mut buf = BytesMut::new();
+        let mut got: Vec<Vec<u8>> = Vec::new();
+        for byte in wire.iter() {
+            buf.extend_from_slice(&[*byte]);
+            while let Some(f) = b.decode(&mut buf).unwrap() {
+                got.push(f.to_vec());
+            }
+        }
+        assert_eq!(got, vec![b"hello".to_vec(), b"world".to_vec(), big]);
+    }
 }
