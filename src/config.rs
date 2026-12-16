@@ -2864,7 +2864,13 @@ pub fn option2bool(option: &str, value: &str) -> bool {
         || option == keys::OPTION_DIRECT_SERVER
         || option == "force-always-relay"
     {
-        value == "Y"
+        if option == keys::OPTION_ALLOW_AUTO_UPDATE {
+            // 自动更新默认开启：从未设置过（空值）视为已勾选，只有显式 "N"
+            // 才是关闭（用户手动取消过）。
+            value != "N"
+        } else {
+            value == "Y"
+        }
     } else {
         value != "N"
     }
