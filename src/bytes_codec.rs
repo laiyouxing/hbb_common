@@ -1,3 +1,4 @@
+use crate::obfs::{FrameState, Obfs};
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use std::io;
 use tokio_util::codec::{Decoder, Encoder};
@@ -5,17 +6,12 @@ use tokio_util::codec::{Decoder, Encoder};
 // Bound speculative allocation from untrusted frame headers.
 const MAX_PREALLOCATED_PAYLOAD_LEN: usize = 256 * 1024;
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct BytesCodec {
-    state: DecodeState,
+    state: FrameState,
     raw: bool,
     max_packet_length: usize,
-}
-
-#[derive(Debug, Clone, Copy)]
-enum DecodeState {
-    Head,
-    Data(usize),
+    obfs: Option<Obfs>,
 }
 
 impl Default for BytesCodec {
@@ -27,10 +23,18 @@ impl Default for BytesCodec {
 impl BytesCodec {
     pub fn new() -> Self {
         Self {
-            state: DecodeState::Head,
+            state: FrameState::Head,
             raw: false,
             max_packet_length: usize::MAX,
+            obfs: None,
         }
+    }
+
+    /// 当配置了 `obfs-key` 时启用传输混淆，否则等价于 `new()`。
+    pub fn new_obfs() -> Self {
+        let mut codec = Self::new();
+        codec.obfs = Obfs::configured();
+        codec
     }
 
     pub fn set_raw(&mut self) {
@@ -79,6 +83,31 @@ impl BytesCodec {
         }
         Ok(Some(src.split_to(n)))
     }
+
+    /// 按原生帧规则给 payload 加长度头（混淆层内部仍复用同一帧格式）。
+    fn frame(&self, data: &[u8]) -> io::Result<BytesMut> {
+        let mut out = BytesMut::with_capacity(data.len() + 4);
+        if self.raw {
+            out.extend_from_slice(data);
+            return Ok(out);
+        }
+        let len = data.len();
+        if len <= 0x3F {
+            out.put_u8((len << 2) as u8);
+        } else if len <= 0x3FFF {
+            out.put_u16_le((len << 2) as u16 | 0x1);
+        } else if len <= 0x3FFFFF {
+            let h = (len << 2) as u32 | 0x2;
+            out.put_u16_le((h & 0xFFFF) as u16);
+            out.put_u8((h >> 16) as u8);
+        } else if len <= 0x3FFFFFFF {
+            out.put_u32_le((len << 2) as u32 | 0x3);
+        } else {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "Overflow"));
+        }
+        out.extend_from_slice(data);
+        Ok(out)
+    }
 }
 
 impl Decoder for BytesCodec {
@@ -86,7 +115,12 @@ impl Decoder for BytesCodec {
     type Error = io::Error;
 
     fn decode(&mut self, src: &mut BytesMut) -> Result<Option<BytesMut>, io::Error> {
-        if self.raw {
+        let max_packet_length = self.max_packet_length;
+        let raw = self.raw;
+        if let Some(obfs) = self.obfs.as_mut() {
+            return obfs.decode(src, &mut self.state, max_packet_length, raw);
+        }
+        if raw {
             if !src.is_empty() {
                 let len = src.len();
                 return Ok(Some(src.split_to(len)));
@@ -95,19 +129,19 @@ impl Decoder for BytesCodec {
             }
         }
         let n = match self.state {
-            DecodeState::Head => match self.decode_head(src)? {
+            FrameState::Head => match self.decode_head(src)? {
                 Some(n) => {
-                    self.state = DecodeState::Data(n);
+                    self.state = FrameState::Data(n);
                     n
                 }
                 None => return Ok(None),
             },
-            DecodeState::Data(n) => n,
+            FrameState::Data(n) => n,
         };
 
         match self.decode_data(n, src)? {
             Some(data) => {
-                self.state = DecodeState::Head;
+                self.state = FrameState::Head;
                 Ok(Some(data))
             }
             None => Ok(None),
@@ -119,6 +153,12 @@ impl Encoder<Bytes> for BytesCodec {
     type Error = io::Error;
 
     fn encode(&mut self, data: Bytes, buf: &mut BytesMut) -> Result<(), io::Error> {
+        if self.obfs.is_some() {
+            let framed = self.frame(&data)?;
+            if let Some(obfs) = self.obfs.as_mut() {
+                return obfs.encode_into(&framed, buf);
+            }
+        }
         if self.raw {
             buf.reserve(data.len());
             buf.put(data);

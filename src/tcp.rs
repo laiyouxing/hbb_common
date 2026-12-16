@@ -99,7 +99,7 @@ impl FramedStream {
                     stream.set_nodelay(true).ok();
                     let addr = stream.local_addr()?;
                     return Ok(Self(
-                        Framed::new(DynTcpStream(Box::new(stream)), BytesCodec::new()),
+                        Framed::new(DynTcpStream(Box::new(stream)), BytesCodec::new_obfs()),
                         addr,
                         None,
                         0,
@@ -133,7 +133,7 @@ impl FramedStream {
 
     pub fn from(stream: impl TcpStreamTrait + Send + Sync + 'static, addr: SocketAddr) -> Self {
         Self(
-            Framed::new(DynTcpStream(Box::new(stream)), BytesCodec::new()),
+            Framed::new(DynTcpStream(Box::new(stream)), BytesCodec::new_obfs()),
             addr,
             None,
             0,
