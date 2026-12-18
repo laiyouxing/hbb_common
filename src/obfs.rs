@@ -47,6 +47,10 @@ enum DecState {
 }
 
 pub struct Obfs {
+    /// 对端地址（仅客户端用来记忆「这台服务器不支持混淆」），不参与密钥派生。
+    peer: Option<String>,
+    /// 是否收到过任何字节（用于区分「对端从不回应」与「握手校验失败」）。
+    got_input: bool,
     psk: Vec<u8>,
     salt: [u8; 16],
     key_out: secretbox::Key,
@@ -73,6 +77,8 @@ impl fmt::Debug for Obfs {
 impl Clone for Obfs {
     fn clone(&self) -> Self {
         Self {
+            peer: self.peer.clone(),
+            got_input: self.got_input,
             psk: self.psk.clone(),
             salt: self.salt,
             key_out: self.key_out.clone(),
@@ -98,6 +104,46 @@ fn is_disabled(v: &str) -> bool {
         v.trim().to_ascii_lowercase().as_str(),
         "off" | "none" | "disable" | "disabled" | "0" | "false" | "no"
     )
+}
+
+// ---- 旧服务器自动回退（客户端用） ----
+
+/// 已确认「只讲明文」的对端地址。进程内有效：一次判定，后续连接直接走明文。
+/// 只用于客户端；服务端进程不会调用 `configured_for`，所以不影响 hbbs/hbbr。
+static LEGACY_PEERS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<String>>> =
+    std::sync::OnceLock::new();
+
+fn legacy_peers() -> &'static std::sync::Mutex<std::collections::HashSet<String>> {
+    LEGACY_PEERS.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()))
+}
+
+/// 该对端是否已被判定为不支持混淆。
+pub fn is_legacy_peer(peer: &str) -> bool {
+    legacy_peers()
+        .lock()
+        .map(|s| s.contains(peer))
+        .unwrap_or(false)
+}
+
+/// 记录「该对端在收到混淆握手后一个字节都没回就断开」，后续连接改走明文。
+pub fn mark_legacy_peer(peer: &str) {
+    let mut first = false;
+    if let Ok(mut s) = legacy_peers().lock() {
+        first = s.insert(peer.to_owned());
+    }
+    if first {
+        log::warn!(
+            "{}: peer closed without answering the obfs handshake, falling back to plaintext",
+            peer
+        );
+    }
+}
+
+/// 仅测试用：清空回退记忆。
+pub fn clear_legacy_peers() {
+    if let Ok(mut s) = legacy_peers().lock() {
+        s.clear();
+    }
 }
 
 /// 读取预共享密钥。
@@ -154,11 +200,49 @@ impl Obfs {
         configured_key().map(Self::new)
     }
 
+    /// 客户端用：已判定该对端不支持混淆时直接返回 None（走明文）。
+    pub fn configured_for(peer: &str) -> Option<Self> {
+        if is_legacy_peer(peer) {
+            return None;
+        }
+        configured_key().map(|k| Self::new_with_peer(k, Some(peer.to_owned())))
+    }
+
+    /// 解包状态还没跨过握手，说明一条完整记录都没收到过。
+    pub fn in_handshake(&self) -> bool {
+        matches!(self.dec, DecState::Handshake) && self.plain.is_empty()
+    }
+
+    pub fn peer(&self) -> Option<&str> {
+        self.peer.as_deref()
+    }
+
+    pub fn received_any(&self) -> bool {
+        self.got_input
+    }
+
     pub fn new(psk: Vec<u8>) -> Self {
+        Self::new_with_peer(psk, None)
+    }
+
+    /// 带对端标识；仅用于客户端记录「该对端只能明文」的回退。
+    pub fn new_with_peer(psk: Vec<u8>, peer: Option<String>) -> Self {
         let mut salt = [0u8; 16];
         sodiumoxide::randombytes::randombytes_into(&mut salt);
+        // 让 salt 首字节的低 2 位为 0、且不为 0：老版本服务器把我们的 56 字节握手
+        // 当成原生帧头来解析时，`head_len = (b0 & 0x3) + 1` 必为 1 字节头，
+        // 帧长 = b0 >> 2，落在 1..=63 之间——它只会再凑几十字节就把这堆随机字节
+        // 当 protobuf 解，随即报错断开，于是客户端能很快看到 EOF 并回退明文；
+        // 否则随机首字节会让它去等一个最大 1GB 的帧，连接一直挂着直到超时。
+        // salt 只参与密钥派生、无需保密，牺牲 2 bit 熵是刻意的。
+        salt[0] &= 0xFC;
+        if salt[0] == 0 {
+            salt[0] = 4;
+        }
         let key_out = derive_key(&psk, &salt);
         Self {
+            peer,
+            got_input: false,
             psk,
             salt,
             key_out,
@@ -222,6 +306,9 @@ impl Obfs {
         max_packet_length: usize,
         raw: bool,
     ) -> io::Result<Option<BytesMut>> {
+        if !src.is_empty() {
+            self.got_input = true;
+        }
         loop {
             if raw {
                 if !self.plain.is_empty() {
@@ -518,5 +605,21 @@ mod tests {
         std::env::set_var("RUSTDESK_OBFS_KEY", "my-private-psk");
         assert_eq!(configured_key().unwrap(), normalize_key("my-private-psk"));
         std::env::remove_var("RUSTDESK_OBFS_KEY");
+    }
+
+    #[test]
+    fn legacy_peer_falls_back_to_plaintext() {
+        let _g = ENV_LOCK.lock().unwrap();
+        std::env::remove_var("RUSTDESK_OBFS_KEY");
+        std::env::remove_var("OBFS_KEY");
+        let peer = "203.0.113.9:21116";
+        assert!(Obfs::configured_for(peer).is_some(), "未标记时走混淆");
+        mark_legacy_peer(peer);
+        assert!(is_legacy_peer(peer));
+        assert!(Obfs::configured_for(peer).is_none(), "标记后走明文");
+        assert!(
+            Obfs::configured_for("203.0.113.10:21116").is_some(),
+            "只影响被标记的那一个对端"
+        );
     }
 }

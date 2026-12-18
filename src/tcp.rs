@@ -98,8 +98,12 @@ impl FramedStream {
                 {
                     stream.set_nodelay(true).ok();
                     let addr = stream.local_addr()?;
+                    let peer = remote_addr.to_string();
                     return Ok(Self(
-                        Framed::new(DynTcpStream(Box::new(stream)), BytesCodec::new_obfs()),
+                        Framed::new(
+                            DynTcpStream(Box::new(stream)),
+                            BytesCodec::new_obfs_for(&peer),
+                        ),
                         addr,
                         None,
                         0,

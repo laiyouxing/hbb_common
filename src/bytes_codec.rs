@@ -37,6 +37,13 @@ impl BytesCodec {
         codec
     }
 
+    /// 客户端用：对已被判定「不讲混淆」的对端直接走明文。
+    pub fn new_obfs_for(peer: &str) -> Self {
+        let mut codec = Self::new();
+        codec.obfs = Obfs::configured_for(peer);
+        codec
+    }
+
     pub fn set_raw(&mut self) {
         self.raw = true;
     }
@@ -145,6 +152,26 @@ impl Decoder for BytesCodec {
                 Ok(Some(data))
             }
             None => Ok(None),
+        }
+    }
+
+    /// 对端关闭时若连一条混淆握手都没收到，判定为「老服务器 / 未启用混淆」，
+    /// 记住该地址，下一次重连由 `new_obfs_for` 直接改走明文（见 `Obfs::mark_legacy_peer`）。
+    fn decode_eof(&mut self, src: &mut BytesMut) -> Result<Option<BytesMut>, io::Error> {
+        let decoded = self.decode(src);
+        // 先解一次，`decode` 会把「本次确实收到过字节」记到 obfs 上；只有
+        // 一个字节都没收到、连握手都没搭起来的 EOF 才判定为老服务器。
+        if let Some(obfs) = self.obfs.as_ref() {
+            if obfs.in_handshake() && !obfs.received_any() {
+                if let Some(peer) = obfs.peer() {
+                    crate::obfs::mark_legacy_peer(peer);
+                }
+            }
+        }
+        match decoded? {
+            Some(frame) => Ok(Some(frame)),
+            None if src.is_empty() => Ok(None),
+            None => Err(io::Error::new(io::ErrorKind::UnexpectedEof, "bytes remaining on stream")),
         }
     }
 }
@@ -360,5 +387,45 @@ mod tests {
             }
         }
         assert_eq!(got, vec![b"hello".to_vec(), b"world".to_vec(), big]);
+    }
+
+    #[test]
+    fn eof_without_peer_handshake_marks_legacy_peer() {
+        let peer = "203.0.113.77:21116";
+        crate::obfs::clear_legacy_peers();
+        let mut codec = BytesCodec::new_obfs_for(peer);
+        let mut buf = BytesMut::new();
+        // 对端一个字节都没回就断开
+        let r = codec.decode_eof(&mut buf).unwrap();
+        assert!(r.is_none());
+        assert!(crate::obfs::is_legacy_peer(peer));
+    }
+
+    #[test]
+    fn eof_after_partial_handshake_does_not_mark_legacy() {
+        let peer = "203.0.113.78:21116";
+        crate::obfs::clear_legacy_peers();
+        let mut codec = BytesCodec::new_obfs_for(peer);
+        let mut buf = BytesMut::from(&[1u8, 2, 3, 4][..]);
+        let _ = codec.decode_eof(&mut buf);
+        assert!(!crate::obfs::is_legacy_peer(peer), "收到过字节不算老服务器");
+    }
+
+    #[test]
+    fn salt_forces_legacy_parser_to_close_fast() {
+        let peer = "203.0.113.90:21116";
+        crate::obfs::clear_legacy_peers();
+        let mut obfs = BytesCodec::new_obfs_for(peer);
+        let mut wire = BytesMut::new();
+        obfs.encode(Bytes::from_static(b"hello"), &mut wire).unwrap();
+        // 老服务器以原生帧头解析：首字节低位 0 → 1 字节头，帧长 1..=63
+        let b0 = wire[0];
+        assert_eq!(b0 & 0x3, 0, "首字节低 2 位必须为 0");
+        let n = (b0 >> 2) as usize;
+        assert!(n >= 1 && n <= 63, "帧长须落在 1..=63，实际 {}", n);
+        // 于是它只需再凑 n 字节就抛给 protobuf → 报错断开，不会挂起等 1GB
+        let mut legacy = BytesCodec::new();
+        let got = legacy.decode(&mut wire.clone()).unwrap();
+        assert!(got.is_some(), "老解析器应在现有字节内立刻产出一帧");
     }
 }
