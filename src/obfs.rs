@@ -162,6 +162,21 @@ pub fn clear_legacy_peers() {
     }
 }
 
+/// 混淆总开关：环境变量显式给了 key 时以其为准，否则看配置项 `enable-obfs`。
+///
+/// 默认开启（配置项为空视为开），只有显式写成 `N`/`off` 才关。
+pub fn enabled() -> bool {
+    for name in ["RUSTDESK_OBFS_KEY", "OBFS_KEY"] {
+        if let Ok(v) = std::env::var(name) {
+            let v = v.trim();
+            if !v.is_empty() {
+                return !is_disabled(v);
+            }
+        }
+    }
+    crate::config::Config::get_option("enable-obfs") != "N"
+}
+
 /// 读取预共享密钥。
 ///
 /// 优先级：`RUSTDESK_OBFS_KEY` > `OBFS_KEY` > 配置项 `obfs-key` > 内置默认。
@@ -213,12 +228,15 @@ fn normalize_key(v: &str) -> Vec<u8> {
 impl Obfs {
     /// 按配置创建；未配置返回 None。
     pub fn configured() -> Option<Self> {
+        if !enabled() {
+            return None;
+        }
         configured_key().map(Self::new)
     }
 
     /// 客户端用：已判定该对端不支持混淆时直接返回 None（走明文）。
     pub fn configured_for(peer: &str) -> Option<Self> {
-        if is_legacy_peer(peer) {
+        if !enabled() || is_legacy_peer(peer) {
             return None;
         }
         configured_key().map(|k| Self::new_with_peer(k, Some(peer.to_owned())))
