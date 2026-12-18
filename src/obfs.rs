@@ -16,7 +16,8 @@
 //! `crate::tcp::Encrypt`（NaCl secretbox）负责，本层只负责"不像 RustDesk"。
 //!
 //! 开关：环境变量 `RUSTDESK_OBFS_KEY` / `OBFS_KEY`，或配置项 `obfs-key`；
-//! 两端必须配置相同值，未配置则不启用（保持与旧版互通）。
+//! 两端必须相同。未配置时使用内置默认 key（混淆默认开启）；把它们设成
+//! `off`/`none`/`0`/`false` 可显式关闭。
 
 use bytes::{Buf, BufMut, BytesMut};
 use sodiumoxide::crypto::secretbox;
@@ -85,23 +86,48 @@ impl Clone for Obfs {
     }
 }
 
-/// 读取配置的预共享密钥；未配置返回 None（不启用混淆）。
+/// 内置默认预共享密钥：未显式配置时自动启用混淆。
+///
+/// 这层只负责「不像 RustDesk」，不是秘密——二进制里可被提取，真正的认证/加密
+/// 仍由上层 `crate::tcp::Encrypt`（服务器公钥）负责。需要私有时再显式配 key。
+const DEFAULT_PSK: &str = "rustdesk-obfs-default-v1-9c3f1a";
+
+/// 显式关闭混淆的取值（不区分大小写）：`RUSTDESK_OBFS_KEY=off` 等。
+fn is_disabled(v: &str) -> bool {
+    matches!(
+        v.trim().to_ascii_lowercase().as_str(),
+        "off" | "none" | "disable" | "disabled" | "0" | "false" | "no"
+    )
+}
+
+/// 读取预共享密钥。
+///
+/// 优先级：`RUSTDESK_OBFS_KEY` > `OBFS_KEY` > 配置项 `obfs-key` > 内置默认。
+/// 前三者任一命中即以其为准（`off`/`none`/`0`/`false`/`no` 表示显式关闭），
+/// 全部未配置时返回内置默认 key，即混淆默认开启。
 pub fn configured_key() -> Option<Vec<u8>> {
     for name in ["RUSTDESK_OBFS_KEY", "OBFS_KEY"] {
         if let Ok(v) = std::env::var(name) {
             let v = v.trim();
             if !v.is_empty() {
-                return Some(normalize_key(v));
+                return if is_disabled(v) {
+                    None
+                } else {
+                    Some(normalize_key(v))
+                };
             }
         }
     }
     let v = crate::config::Config::get_option("obfs-key");
     let v = v.trim();
-    if v.is_empty() {
-        None
-    } else {
-        Some(normalize_key(v))
+    if !v.is_empty() {
+        return if is_disabled(v) {
+            None
+        } else {
+            Some(normalize_key(v))
+        };
     }
+    Some(normalize_key(DEFAULT_PSK))
 }
 
 /// 64 位十六进制直接当 32 字节密钥，其余字符串取 SHA-256。
@@ -459,5 +485,38 @@ mod tests {
         let (_, mut dec) = session(b"key-b");
         let mut state = FrameState::Head;
         assert!(dec.decode(&mut wire, &mut state, usize::MAX, false).is_err());
+    }
+
+    /// 环境变量是进程级全局状态，涉及它的用例串行执行。
+    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn default_key_enables_obfs_when_unset() {
+        let _g = ENV_LOCK.lock().unwrap();
+        std::env::remove_var("RUSTDESK_OBFS_KEY");
+        std::env::remove_var("OBFS_KEY");
+        let k = configured_key().expect("未配置时应回退到内置默认 key，即默认开启");
+        assert_eq!(k, normalize_key(DEFAULT_PSK));
+        assert_eq!(k.len(), 32);
+        assert!(Obfs::configured().is_some());
+    }
+
+    #[test]
+    fn explicit_off_disables_obfs() {
+        let _g = ENV_LOCK.lock().unwrap();
+        for v in ["off", "NONE", "0", "false", "no"] {
+            std::env::set_var("RUSTDESK_OBFS_KEY", v);
+            assert!(configured_key().is_none(), "{v} 应关闭混淆");
+        }
+        std::env::remove_var("RUSTDESK_OBFS_KEY");
+        assert!(configured_key().is_some());
+    }
+
+    #[test]
+    fn explicit_key_overrides_default() {
+        let _g = ENV_LOCK.lock().unwrap();
+        std::env::set_var("RUSTDESK_OBFS_KEY", "my-private-psk");
+        assert_eq!(configured_key().unwrap(), normalize_key("my-private-psk"));
+        std::env::remove_var("RUSTDESK_OBFS_KEY");
     }
 }
