@@ -108,28 +108,44 @@ fn is_disabled(v: &str) -> bool {
 
 // ---- 旧服务器自动回退（客户端用） ----
 
-/// 已确认「只讲明文」的对端地址。进程内有效：一次判定，后续连接直接走明文。
-/// 只用于客户端；服务端进程不会调用 `configured_for`，所以不影响 hbbs/hbbr。
-static LEGACY_PEERS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<String>>> =
+/// 已确认「只讲明文」的对端地址 → 判定时间。
+/// 只用于客户端；服务端进程不会调用 `configured_for`，不影响 hbbs/hbbr。
+/// 记了有效期：万一是误判（新服务器在握手前就断开），到期后会自动再试一次混淆。
+static LEGACY_PEERS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, std::time::Instant>>> =
     std::sync::OnceLock::new();
 
-fn legacy_peers() -> &'static std::sync::Mutex<std::collections::HashSet<String>> {
-    LEGACY_PEERS.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()))
+/// 回退判定的有效期。
+const LEGACY_PEER_TTL: std::time::Duration = std::time::Duration::from_secs(600);
+
+fn legacy_peers() -> &'static std::sync::Mutex<std::collections::HashMap<String, std::time::Instant>> {
+    LEGACY_PEERS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
 }
 
-/// 该对端是否已被判定为不支持混淆。
+/// 该对端是否已被判定为不支持混淆（且判定尚未过期）。
 pub fn is_legacy_peer(peer: &str) -> bool {
-    legacy_peers()
-        .lock()
-        .map(|s| s.contains(peer))
-        .unwrap_or(false)
+    let mut guard = match legacy_peers().lock() {
+        Ok(g) => g,
+        Err(_) => return false,
+    };
+    match guard.get(peer) {
+        Some(at) => {
+            if at.elapsed() <= LEGACY_PEER_TTL {
+                return true;
+            }
+            guard.remove(peer);
+        }
+        None => return false,
+    }
+    drop(guard);
+    log::info!("{}: legacy-peer mark expired, retrying obfs", peer);
+    false
 }
 
 /// 记录「该对端在收到混淆握手后一个字节都没回就断开」，后续连接改走明文。
 pub fn mark_legacy_peer(peer: &str) {
     let mut first = false;
     if let Ok(mut s) = legacy_peers().lock() {
-        first = s.insert(peer.to_owned());
+        first = s.insert(peer.to_owned(), std::time::Instant::now()).is_none();
     }
     if first {
         log::warn!(
