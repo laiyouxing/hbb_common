@@ -160,6 +160,12 @@ impl Stream {
         Self::Tcp(tcp::FramedStream::from(stream, stream_addr))
     }
 
+    /// 客户端连出用：对已判定「不讲混淆」的对端自动走明文。
+    #[inline]
+    pub fn from_peer(stream: TcpStream, stream_addr: SocketAddr) -> Self {
+        Self::Tcp(tcp::FramedStream::from_peer(stream, stream_addr))
+    }
+
     #[inline]
     #[cfg(feature = "webrtc")]
     pub fn get_webrtc_stream(&self) -> Option<webrtc::WebRTCStream> {

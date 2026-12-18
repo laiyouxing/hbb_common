@@ -144,6 +144,17 @@ impl FramedStream {
         )
     }
 
+    /// 客户端主动连出时用：对已判定「不讲混淆」的对端直接走明文。
+    pub fn from_peer(stream: impl TcpStreamTrait + Send + Sync + 'static, addr: SocketAddr) -> Self {
+        let codec = BytesCodec::new_obfs_for(&addr.to_string());
+        Self(
+            Framed::new(DynTcpStream(Box::new(stream)), codec),
+            addr,
+            None,
+            0,
+        )
+    }
+
     pub fn set_raw(&mut self) {
         self.0.codec_mut().set_raw();
         self.2 = None;
